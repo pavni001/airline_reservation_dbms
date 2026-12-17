@@ -1,6 +1,8 @@
 -- ============================================================
 -- AIRLINE RESERVATION & FLIGHT MANAGEMENT SYSTEM
 -- MySQL 8.0 | Consolidated Phase 3 + Phase 4 SQL
+-- Corrected revision: cursor cleanup handlers and reservation
+-- status validation/record-existence checks have been improved.
 -- Source: supplied Phase 3 PDF and Phase 4 PowerPoint.
 --
 -- IMPORTANT:
@@ -459,6 +461,7 @@ BEGIN
     DECLARE v_id INT;
     DECLARE v_no VARCHAR(20);
     DECLARE v_status VARCHAR(30);
+    DECLARE v_cursor_open BOOLEAN DEFAULT FALSE;
 
     DECLARE flight_cursor CURSOR FOR
         SELECT Flight_Id, Flight_Number, Flight_Status
@@ -466,16 +469,24 @@ BEGIN
         ORDER BY Flight_Id;
 
     DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = 1;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        IF v_cursor_open THEN
+            CLOSE flight_cursor;
+        END IF;
+        DROP TEMPORARY TABLE IF EXISTS Flight_Cursor_Report;
+        RESIGNAL;
+    END;
 
-    CREATE TEMPORARY TABLE IF NOT EXISTS Flight_Cursor_Report (
+    DROP TEMPORARY TABLE IF EXISTS Flight_Cursor_Report;
+    CREATE TEMPORARY TABLE Flight_Cursor_Report (
         Flight_Id INT,
         Flight_Number VARCHAR(20),
         Flight_Status VARCHAR(30)
     );
 
-    DELETE FROM Flight_Cursor_Report;
-
     OPEN flight_cursor;
+    SET v_cursor_open = TRUE;
 
     flight_loop: LOOP
         FETCH flight_cursor INTO v_id, v_no, v_status;
@@ -489,6 +500,7 @@ BEGIN
     END LOOP;
 
     CLOSE flight_cursor;
+    SET v_cursor_open = FALSE;
 
     SELECT * FROM Flight_Cursor_Report ORDER BY Flight_Id;
 END$$
@@ -501,6 +513,7 @@ BEGIN
     DECLARE v_pnr VARCHAR(20);
     DECLARE v_class VARCHAR(30);
     DECLARE v_status VARCHAR(30);
+    DECLARE v_cursor_open BOOLEAN DEFAULT FALSE;
 
     DECLARE reservation_cursor CURSOR FOR
         SELECT Reservation_Id, PNR_Number, Travel_Class, Reservation_Status
@@ -508,17 +521,25 @@ BEGIN
         ORDER BY Reservation_Id;
 
     DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = 1;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        IF v_cursor_open THEN
+            CLOSE reservation_cursor;
+        END IF;
+        DROP TEMPORARY TABLE IF EXISTS Reservation_Cursor_Report;
+        RESIGNAL;
+    END;
 
-    CREATE TEMPORARY TABLE IF NOT EXISTS Reservation_Cursor_Report (
+    DROP TEMPORARY TABLE IF EXISTS Reservation_Cursor_Report;
+    CREATE TEMPORARY TABLE Reservation_Cursor_Report (
         Reservation_Id INT,
         PNR_Number VARCHAR(20),
         Travel_Class VARCHAR(30),
         Reservation_Status VARCHAR(30)
     );
 
-    DELETE FROM Reservation_Cursor_Report;
-
     OPEN reservation_cursor;
+    SET v_cursor_open = TRUE;
 
     reservation_loop: LOOP
         FETCH reservation_cursor
@@ -533,6 +554,7 @@ BEGIN
     END LOOP;
 
     CLOSE reservation_cursor;
+    SET v_cursor_open = FALSE;
 
     SELECT * FROM Reservation_Cursor_Report ORDER BY Reservation_Id;
 END$$
@@ -543,6 +565,8 @@ CREATE PROCEDURE Update_Reservation_Status(
     IN p_new_status VARCHAR(30)
 )
 BEGIN
+    DECLARE v_exists INT DEFAULT 0;
+
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
         ROLLBACK;
@@ -551,14 +575,25 @@ BEGIN
 
     START TRANSACTION;
 
+    IF p_new_status IS NULL OR p_new_status NOT IN
+       ('Confirmed', 'Pending', 'Cancelled', 'Completed') THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Invalid reservation status';
+    END IF;
+
+    SELECT COUNT(*)
+    INTO v_exists
+    FROM Reservation
+    WHERE Reservation_Id = p_reservation_id;
+
+    IF v_exists = 0 THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Reservation not found';
+    END IF;
+
     UPDATE Reservation
     SET Reservation_Status = p_new_status
     WHERE Reservation_Id = p_reservation_id;
-
-    IF ROW_COUNT() = 0 THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Reservation not found or status unchanged';
-    END IF;
 
     COMMIT;
 
@@ -576,6 +611,11 @@ CREATE PROCEDURE Add_Baggage_Record(
     IN p_baggage_status VARCHAR(30)
 )
 BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        RESIGNAL;
+    END;
+
     IF p_baggage_weight IS NULL OR p_baggage_weight <= 0 THEN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = 'Baggage weight must be greater than zero';
